@@ -1,0 +1,623 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SB: "1.12.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Generate project
+        run: |
+          mkdir -p app/src/main/java/app/azad app/src/main/res/drawable-nodpi
+          cp icon.png app/src/main/res/drawable-nodpi/ic_app.png
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Azad"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'app.azad'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'app.azad'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+              packaging { jniLibs { useLegacyPackaging = true } }
+          }
+          dependencies { implementation 'com.google.zxing:core:3.5.3' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="Net Azad" android:icon="@drawable/ic_app" android:extractNativeLibs="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CoreService" android:exported="false" android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="local proxy"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/app/azad/CoreService.kt <<'EOF'
+          package app.azad
+          import android.app.*
+          import android.content.Intent
+          import android.os.Build
+          import android.os.IBinder
+          import java.io.File
+
+          class CoreService : Service() {
+              private var process: Process? = null
+              private var dnstt: Process? = null
+              companion object { @Volatile var log = "" }
+              override fun onBind(i: Intent?): IBinder? = null
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel("c", "Azad", NotificationManager.IMPORTANCE_LOW))
+                  val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "c") else Notification.Builder(this)
+                  startForeground(1, b.setContentTitle("Azad 127.0.0.1:2080").setSmallIcon(android.R.drawable.ic_lock_lock).build())
+                  process?.destroy()
+                  dnstt?.destroy()
+                  log = ""
+                  try {
+                      i?.getStringArrayExtra("dns")?.let { a ->
+                          val d = ProcessBuilder(listOf(File(applicationInfo.nativeLibraryDir, a[0]).path) + a.drop(1)).redirectErrorStream(true).start()
+                          dnstt = d
+                          Thread {
+                              try { d.inputStream.bufferedReader().forEachLine { log = (log + it + "\n").takeLast(3000) } } catch (_: Exception) {}
+                          }.start()
+                      }
+                      val p = ProcessBuilder(File(applicationInfo.nativeLibraryDir, "libsingbox.so").path,
+                          "run", "-c", File(filesDir, "config.json").path, "-D", filesDir.path)
+                          .redirectErrorStream(true).start()
+                      process = p
+                      Thread {
+                          try { p.inputStream.bufferedReader().forEachLine { log = (log + it + "\n").takeLast(3000) } } catch (_: Exception) {}
+                      }.start()
+                  } catch (e: Exception) { log = e.toString() }
+                  return START_NOT_STICKY
+              }
+              override fun onDestroy() { process?.destroy(); dnstt?.destroy(); log += "stopped\n" }
+          }
+          EOF
+          cat > app/src/main/java/app/azad/Parser.kt <<'EOF'
+          package app.azad
+          import android.net.Uri
+          import android.util.Base64
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          object Parser {
+              fun b64(s: String) = String(Base64.decode(s.trim().replace('-', '+').replace('_', '/'), Base64.DEFAULT))
+              private fun obj(vararg p: Pair<String, Any>) = JSONObject().apply { p.forEach { put(it.first, it.second) } }
+
+              private fun transport(o: JSONObject, type: String?, path: String?, host: String?, service: String?) {
+                  when (type) {
+                      null, "", "tcp", "raw" -> {}
+                      "ws" -> o.put("transport", obj("type" to "ws", "path" to (path ?: "/"), "headers" to obj("Host" to (host ?: o.getString("server")))))
+                      "grpc" -> o.put("transport", obj("type" to "grpc", "service_name" to (service ?: "")))
+                      else -> error("unsupported transport $type")
+                  }
+              }
+
+              fun parse(link: String): JSONObject {
+                  if (link.startsWith("{")) return JSONObject(link)
+                  if (link.startsWith("vmess://")) {
+                      val j = JSONObject(b64(link.substring(8)))
+                      val o = obj("type" to "vmess", "server" to j.getString("add"), "server_port" to j.getString("port").toInt(),
+                          "uuid" to j.getString("id"), "security" to "auto")
+                      if (j.optString("tls") == "tls") o.put("tls", obj("enabled" to true, "server_name" to j.optString("sni").ifEmpty { j.optString("host").ifEmpty { j.getString("add") } }))
+                      transport(o, j.optString("net"), j.optString("path"), j.optString("host").ifEmpty { null }, j.optString("path"))
+                      return o
+                  }
+                  var s = link.substringBefore('#')
+                  if (s.startsWith("ss://") && !s.contains('@')) s = "ss://" + b64(s.substring(5))
+                  val u = Uri.parse(s)
+                  fun q(k: String) = u.getQueryParameter(k)
+                  val auth = u.encodedAuthority!!
+                  val user = Uri.decode(auth.substringBeforeLast('@'))
+                  val hp = auth.substringAfterLast('@')
+                  val host = hp.substringBeforeLast(':').trim('[', ']')
+                  val o = obj("server" to host, "server_port" to hp.substringAfterLast(':').toInt())
+                  val tls = obj("enabled" to true, "server_name" to (q("sni") ?: host))
+                  if (q("allowInsecure") == "1" || q("insecure") == "1") tls.put("insecure", true)
+                  q("alpn")?.let { tls.put("alpn", JSONArray(it.split(','))) }
+                  val security = q("security")
+                  if (q("ech") != null) tls.put("ech", obj("enabled" to true))
+                  if (security == "reality") tls.put("reality", obj("enabled" to true, "public_key" to q("pbk")!!, "short_id" to (q("sid") ?: "")))
+                  val fp = q("fp") ?: if (security == "reality") "chrome" else null
+                  if (fp != null) tls.put("utls", obj("enabled" to true, "fingerprint" to fp))
+                  when (u.scheme) {
+                      "vless" -> {
+                          o.put("type", "vless").put("uuid", user)
+                          q("flow")?.let { if (it.isNotEmpty()) o.put("flow", it) }
+                          if (security == "tls" || security == "reality") o.put("tls", tls)
+                          transport(o, q("type"), q("path"), q("host"), q("serviceName"))
+                      }
+                      "trojan" -> {
+                          o.put("type", "trojan").put("password", user).put("tls", tls)
+                          transport(o, q("type"), q("path"), q("host"), q("serviceName"))
+                      }
+                      "hy2", "hysteria2" -> {
+                          o.put("type", "hysteria2").put("password", user).put("tls", tls)
+                          q("obfs-password")?.let { o.put("obfs", obj("type" to "salamander", "password" to it)) }
+                      }
+                      "tuic" -> o.put("type", "tuic").put("uuid", user.substringBefore(':')).put("password", user.substringAfter(':')).put("tls", tls)
+                      "ss" -> {
+                          val c = if (user.contains(':')) user else b64(user)
+                          o.put("type", "shadowsocks").put("method", c.substringBefore(':')).put("password", c.substringAfter(':'))
+                      }
+                      "ssh" -> {
+                          o.put("type", "ssh").put("user", user.substringBefore(':')).put("password", user.substringAfter(':', ""))
+                      }
+                      "socks", "socks5" -> {
+                          o.put("type", "socks").put("version", "5")
+                          if (auth.contains('@')) o.put("username", user.substringBefore(':')).put("password", user.substringAfter(':', ""))
+                      }
+                      else -> error("unsupported link")
+                  }
+                  return o
+              }
+
+              fun config(links: List<String>, mode: Int, share: Boolean, warp: String, clean: String, sni: String, front: String, chain: Boolean, split: Boolean): String {
+                  val listen = if (share) "0.0.0.0" else "127.0.0.1"
+                  fun base(final: String) = obj("log" to obj("level" to "warn"),
+                      "dns" to obj("servers" to JSONArray().put(obj("type" to "https", "tag" to "doh", "server" to "1.1.1.1"))),
+                      "inbounds" to JSONArray().put(obj("type" to "mixed", "listen" to listen, "listen_port" to 2080)),
+                      "route" to obj("final" to final, "default_domain_resolver" to "doh"))
+                  val direct = obj("type" to "direct", "tag" to "direct")
+                  if (mode == 1) return base("direct").put("outbounds", JSONArray().put(direct)).apply {
+                      getJSONObject("route").put("rules", JSONArray().put(obj("action" to "sniff")).put(obj("action" to "route-options", "tls_fragment" to true)))
+                  }.toString()
+                  if (mode == 8) return base("direct").put("outbounds", JSONArray().put(direct)).toString()
+                  if (mode == 9) return base("direct").put("outbounds", JSONArray().put(direct)).apply {
+                      getJSONObject("route").put("rules", JSONArray().put(obj("action" to "sniff")).put(obj("action" to "route-options", "tls_record_fragment" to true)))
+                  }.toString()
+                  if (mode >= 4) return base("bd").put("outbounds", JSONArray().put(obj("type" to "socks", "tag" to "bd", "server" to "127.0.0.1", "server_port" to 7000, "version" to "5"))).apply {
+                      getJSONObject("route").put("rules", JSONArray().put(obj("action" to "resolve")))
+                  }.toString()
+                  if (mode == 3) return base("dt").put("outbounds", JSONArray().put(obj("type" to "socks", "tag" to "dt", "server" to "127.0.0.1", "server_port" to 7000, "version" to "5"))).toString()
+                  if (mode == 2) {
+                      require(warp.isNotEmpty()) { "اول WARP را بساز" }
+                      return base("warp").put("endpoints", JSONArray().put(JSONObject(warp))).put("outbounds", JSONArray().put(direct)).toString()
+                  }
+                  if (links.size == 1 && links[0].startsWith("{") && JSONObject(links[0]).has("outbounds")) return links[0]
+                  val out = JSONArray()
+                  val tags = JSONArray()
+                  links.forEachIndexed { i, l ->
+                      runCatching { parse(l) }.getOrNull()?.takeIf { !it.has("outbounds") }?.let {
+                          if (clean.isNotEmpty() && it.has("transport")) it.put("server", clean)
+                          if (sni.isNotEmpty()) it.optJSONObject("tls")?.put("server_name", sni)
+                          if (front.isNotEmpty()) it.optJSONObject("transport")?.takeIf { t -> t.optString("type") == "ws" }?.put("headers", obj("Host" to front))
+                          out.put(it.put("tag", "p$i")); tags.put("p$i")
+                      }
+                  }
+                  require(tags.length() > 0) { "کانفیگ معتبری نیست" }
+                  out.put(obj("type" to "urltest", "tag" to "auto", "outbounds" to tags, "interval" to "3m"))
+                  val cfg = base("auto")
+                  if (chain) {
+                      require(tags.length() > 1) { "برای زنجیره دو کانفیگ لازم است" }
+                      out.getJSONObject(1).put("detour", tags.getString(0))
+                      cfg.getJSONObject("route").put("final", tags.getString(1))
+                  }
+                  if (split) {
+                      out.put(obj("type" to "direct", "tag" to "ir", "domain_resolver" to "irdns"))
+                      cfg.getJSONObject("dns").getJSONArray("servers").put(obj("type" to "udp", "tag" to "irdns", "server" to "178.22.122.100"))
+                      cfg.getJSONObject("route").put("rules", JSONArray().put(obj("action" to "sniff")).put(obj("domain_suffix" to JSONArray().put(".ir"), "outbound" to "ir")))
+                  }
+                  return cfg.put("outbounds", out).toString()
+              }
+          }
+          EOF
+          cat > app/src/main/java/app/azad/MainActivity.kt <<'EOF'
+          package app.azad
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ContentValues
+          import android.graphics.Bitmap
+          import android.provider.MediaStore
+          import com.google.zxing.BarcodeFormat
+          import com.google.zxing.EncodeHintType
+          import com.google.zxing.MultiFormatWriter
+          import android.content.Intent
+          import android.net.Uri
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.view.View
+          import android.os.*
+          import android.widget.*
+          import android.util.Base64
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.InetSocketAddress
+          import java.net.Proxy
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.*
+
+          class MainActivity : Activity() {
+              private val links = mutableListOf<String>()
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var logView: TextView
+              private lateinit var status: TextView
+              private lateinit var rows: LinearLayout
+              private val cards = mutableMapOf<Int, View>()
+              private val tick = object : Runnable {
+                  override fun run() { logView.text = CoreService.log; handler.postDelayed(this, 1000) }
+              }
+              private fun prefs() = getSharedPreferences("d", 0)
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun bg(a: String, b: String = a) = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Color.parseColor(a), Color.parseColor(b))).apply { cornerRadius = dp(18).toFloat() }
+              private fun text(t: String, size: Float = 14f, color: String = "#E8ECF8") = TextView(this).apply { text = t; textSize = size; setTextColor(Color.parseColor(color)) }
+              private fun box(p: LinearLayout, back: GradientDrawable = bg("#171C2E")) = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  background = back
+                  setPadding(dp(16), dp(14), dp(16), dp(14))
+                  p.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+              }
+              private fun button(p: LinearLayout, t: String, a: String = "#6C5CE7", b: String = "#00B4D8", f: () -> Unit) = p.addView(Button(this).apply {
+                  text = t; isAllCaps = false; setTextColor(Color.WHITE); background = bg(a, b); setOnClickListener { f() }
+              }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+              private fun field(p: LinearLayout, key: String, h: String) = EditText(this).apply {
+                  hint = h; setText(prefs().getString(key, "")); setSingleLine(); setTextColor(Color.WHITE); setHintTextColor(Color.GRAY)
+                  p.addView(this)
+              }
+              private fun info(title: String, body: String) { AlertDialog.Builder(this).setTitle(title).setMessage(body).setPositiveButton("باشه", null).show() }
+              private fun open(url: String) { runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }.onFailure { toast("برنامه‌ای برای باز کردن نیست") } }
+              private fun select(m: Int) {
+                  prefs().edit().putInt("m", m).apply()
+                  cards.forEach { (k, v) -> v.background = if (k == m) bg("#3B2F8F", "#0F6E8C") else bg("#171C2E") }
+              }
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                  val saved = JSONArray(prefs().getString("l", "[]"))
+                  for (i in 0 until saved.length()) links.add(saved.getString(i))
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutDirection = View.LAYOUT_DIRECTION_RTL; setPadding(dp(16), dp(40), dp(16), dp(32)) }
+                  setContentView(ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B0E18")); addView(root) })
+                  val top = box(root, bg("#6C5CE7", "#00B4D8"))
+                  top.addView(text("Net Azad", 30f, "#FFFFFF").apply { typeface = Typeface.DEFAULT_BOLD })
+                  status = text("خاموش", 14f, "#FFFFFF")
+                  top.addView(status)
+                  val share = CheckBox(this).apply { text = "اشتراک در وای‌فای (بدون رمز)"; setTextColor(Color.WHITE) }
+                  top.addView(share)
+                  var ip: EditText? = null
+                  var sni: EditText? = null
+                  var dt: EditText? = null
+                  var host: EditText? = null
+                  button(top, "اتصال", "#00C853", "#009688") {
+                      prefs().edit().putString("ip", ip!!.text.toString().trim()).putString("sni", sni!!.text.toString().trim()).putString("dt", dt!!.text.toString().trim()).putString("host", host!!.text.toString().trim()).apply()
+                      status.text = "در حال اجرا روی 127.0.0.1:2080"
+                      connect(prefs().getInt("m", 0), share.isChecked)
+                  }
+                  (top.getChildAt(top.childCount - 1) as Button).apply {
+                      textSize = 22f
+                      background = bg("#00E676", "#00897B").apply { shape = GradientDrawable.OVAL; setStroke(dp(6), Color.parseColor("#55FFFFFF")) }
+                      layoutParams = LinearLayout.LayoutParams(dp(150), dp(150)).apply { gravity = android.view.Gravity.CENTER_HORIZONTAL; topMargin = dp(12); bottomMargin = dp(8) }
+                  }
+                  button(top, "⚡ پیدا کردن خودکار", "#FF8F00", "#F4511E") { auto(share.isChecked) }
+                  button(top, "قطع", "#E53935", "#AD1457") { run++; stopService(Intent(this, CoreService::class.java)); status.text = "خاموش" }
+                  button(top, "تنظیم پروکسی تلگرام", "#1E88E5", "#1565C0") { open("tg://socks?server=127.0.0.1&port=2080") }
+                  root.addView(text("متودهای داخل اپ", 18f))
+                  fun method(m: Int, name: String, tag: String, guide: String) {
+                      val c = box(root)
+                      cards[m] = c
+                      c.addView(text(name, 17f))
+                      c.addView(text(tag, 12f, "#8BE9C0"))
+                      c.setOnClickListener { select(m) }
+                      button(c, "راهنما", "#2A3150", "#2A3150") { info(name, guide) }
+                  }
+                  method(0, "کانفیگ‌های من", "مطمئن‌ترین", "لینک VLESS، VMess، Trojan، SS، Hysteria2، TUIC، ساب یا JSON را پایین اضافه کن، این کارت را بزن و اتصال را بزن. دامین فرانت و Workers هم از همین راه با کانفیگ خودت کار می‌کنند.")
+                  method(1, "تکه کردن TLS", "بدون سرور", "کارت را انتخاب کن و وصل شو. فقط فیلتر روی نام سایت را دور می‌زند، نه مسدودی IP.")
+                  method(4, "DPI Desync", "بدون سرور و روت", "کارت را انتخاب کن و وصل شو. روی بعضی اپراتورها و سایت‌ها جواب می‌دهد.")
+                  method(5, "SNI Spoofing", "آزمایشی، بدون سرور", "یک بسته جعلی با SNI دیگر قبل از اتصال اصلی می‌فرستد. SNI دلخواه را در تنظیمات بنویس یا خالی بگذار. روی بعضی شبکه‌ها سایت‌ها را خراب می‌کند.")
+                  method(6, "DPI ترکیبی", "رایگان", "اگر DPI Desync جواب نداد این را امتحان کن.")
+                  method(7, "DPI OOB", "رایگان", "روش دیگری برای فریب DPI. روی بعضی سایت‌ها ممکن است خطا بدهد.")
+                  method(9, "تکه‌تکه کردن رکورد TLS", "رایگان", "شبیه تکه کردن TLS ولی در سطح رکورد.")
+                  method(8, "DNS امن (DoH)", "رایگان", "فقط دستکاری DNS را دور می‌زند، نه مسدودی IP یا نام سایت.")
+                  method(2, "Cloudflare WARP", "رایگان", "اول دکمه ساخت WARP را پایین بزن، بعد وصل شو. ممکن است در ایران بسته باشد.")
+                  method(3, "تونل DNS", "سرور خودت", "روی یک سرور خارج dnstt-server با پروکسی SOCKS راه بینداز و رکورد NS دامنه را به آن بده. پایین بنویس: دامنه کلیدعمومی ریزالور. کند است.")
+                  root.addView(text("تنظیمات", 18f))
+                  val cfg = box(root)
+                  val input = field(cfg, "in", "کانفیگ یا لینک ساب")
+                  button(cfg, "افزودن") { add(input.text.toString().trim()); input.setText("") }
+                  rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  cfg.addView(rows)
+                  ip = field(cfg, "ip", "IP تمیز کلادفلر (اختیاری)")
+                  sni = field(cfg, "sni", "SNI دلخواه (اختیاری)")
+                  host = field(cfg, "host", "دامین فرانت: Host واقعی (SNI = دامنه پوششی)")
+                  dt = field(cfg, "dt", "تونل DNS: دامنه کلید ریزالور")
+                  button(cfg, "ساخت WARP رایگان") { makeWarp() }
+                  fun check(key: String, t: String) = cfg.addView(CheckBox(this).apply {
+                      text = t; setTextColor(Color.WHITE); isChecked = prefs().getBoolean(key, false)
+                      setOnCheckedChangeListener { _, v -> prefs().edit().putBoolean(key, v).apply() }
+                  })
+                  check("ch", "زنجیره: کانفیگ دوم از داخل اولی")
+                  check("sp", "سایت‌های ir. مستقیم باز شوند")
+                  button(cfg, "ارسال نصب‌کننده اپ به دیگران") { shareApk() }
+                  root.addView(text("راهنمای روش‌های دیگر (داخل اپ اجرا نمی‌شوند)", 18f))
+                  fun other(name: String, guide: String, url: String? = null) {
+                      val c = box(root)
+                      c.addView(text(name, 16f, "#AAB2CF"))
+                      c.setOnClickListener {
+                          val d = AlertDialog.Builder(this).setTitle(name).setMessage(guide).setPositiveButton("باشه", null)
+                          if (url != null) d.setNeutralButton("باز کردن") { _, _ -> open(url) }
+                          d.show()
+                      }
+                  }
+                  other("سایفون", "برنامه رسمی را از قبل نصب کن. بدون سرور شخصی کار می‌کند.", "https://psiphon.ca")
+                  other("Tor + Snowflake", "Orbot را نصب کن و پل Snowflake را انتخاب کن. کند است.", "https://orbot.app")
+                  other("meek و Conjure", "پل‌های تور هستند. در Orbot یا Tor Browser بخش Bridges را باز کن و اگر در نسخه تو بود انتخابشان کن. کندند.", "https://orbot.app")
+                  other("Lantern", "برنامه جداست. از قبل نصب و تست کن.", "https://lantern.io")
+                  other("Bitchat", "پیام بلوتوثی بدون اینترنت. وب‌گردی نمی‌دهد.", "https://github.com/permissionlesstech/bitchat-android")
+                  other("تونل بله (راهنمای کامل)", "دو نفر لازم است: تو در ایران و یک آشنای مطمئن خارج از ایران با اندروید.\n\n۱. هر دو نفر حساب بله بسازید و برنامه BaleVPN را از صفحه پروژه نصب کنید.\n\n۲. هر دو داخل برنامه با حساب خودتان وارد شوید. برای شماره خارجی کد ممکن است از تلگرام بیاید.\n\n۳. آشنای خارج حالت Server را روشن کند، گوشی به اینترنت و شارژر وصل بماند.\n\n۴. تو حالت Client را بزن و به حساب او وصل شو.\n\n۵. قبل از قطعی یک بار با هم تست کنید.\n\nهشدار: بله می‌بیند چه کسی به چه کسی وصل است و در حالت VPN ممکن است محتوای رمزنشده را بخواند. فقط سایت https باز کن و کار حساس انجام نده. اتصال در قطعی کامل تضمینی نیست.", "https://github.com/kookoo1sabzy/BaleVPN")
+                  other("Apps Script", "رله روی اکانت گوگل خودت. گواهی MITM لازم دارد و کلیدش را به کسی نده.", "https://github.com/masterking32/MasterHttpRelayVPN")
+                  other("ایتا، روبیکا، آپارات", "پروژه آماده و مطمئنی برایشان سراغ ندارم. حساب‌ها به هویت تو وصل‌اند.")
+                  other("GitHub و درایو", "به سرور یا رله جدا نیاز دارند و ممکن است حساب مسدود شود.")
+                  other("ایمیل و MQTT", "به سرور خارج نیاز دارند و بسیار کندند. بیشتر برای پیام مناسب‌اند.")
+                  other("ICMP", "روی اندروید معمولاً روت و سرور شخصی می‌خواهد.")
+                  logView = text("", 11f, "#7C86A8").apply { setTextIsSelectable(true) }
+                  root.addView(logView)
+                  tabs(root, top)
+                  select(prefs().getInt("m", 0))
+                  save()
+              }
+
+              private var run = 0
+
+              private fun tabs(root: LinearLayout, top: View) {
+                  val names = listOf("متودها", "تنظیمات", "راهنما")
+                  val pages = names.map { LinearLayout(this).apply { orientation = LinearLayout.VERTICAL } }
+                  val all = (0 until root.childCount).map { root.getChildAt(it) }.filter { it !== top && it !== logView }
+                  root.removeAllViews()
+                  var n = -1
+                  all.forEach {
+                      if (it is TextView && it !is Button) n++
+                      pages[n.coerceIn(0, 2)].addView(it)
+                  }
+                  val bar = LinearLayout(this)
+                  val buttons = names.map { Button(this).apply { text = it; setTextColor(Color.WHITE) } }
+                  fun show(k: Int) {
+                      pages.forEachIndexed { i, p -> p.visibility = if (i == k) View.VISIBLE else View.GONE }
+                      buttons.forEachIndexed { i, b -> b.background = if (i == k) bg("#6C5CE7", "#00B4D8") else bg("#171C2E") }
+                  }
+                  buttons.forEachIndexed { i, b ->
+                      b.setOnClickListener { show(i) }
+                      bar.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), dp(10)) })
+                  }
+                  root.addView(top)
+                  root.addView(bar)
+                  pages.forEach { root.addView(it) }
+                  root.addView(logView)
+                  show(0)
+              }
+
+              private fun auto(share: Boolean) {
+                  val list = mutableListOf(8, 1, 9, 4, 6, 7, 5)
+                  if (!prefs().getString("w", "").isNullOrEmpty()) list.add(2)
+                  if (links.isNotEmpty()) list.add(0, 0)
+                  val id = ++run
+                  fun next(i: Int) {
+                      if (id != run) return
+                      stopService(Intent(this, CoreService::class.java))
+                      if (i >= list.size) { status.text = "هیچ متودی وصل نشد"; return }
+                      status.text = "آزمایش ${i + 1} از ${list.size}…"
+                      handler.postDelayed({
+                          if (id != run) return@postDelayed
+                          select(list[i])
+                          connect(list[i], share)
+                          handler.postDelayed({
+                              Thread {
+                                  val ok = test()
+                                  runOnUiThread {
+                                      if (id == run) {
+                                          if (ok) status.text = "وصل شد ✅" else next(i + 1)
+                                      }
+                                  }
+                              }.start()
+                          }, 3000)
+                      }, 1000)
+                  }
+                  next(0)
+              }
+
+              private fun test(): Boolean = try {
+                  val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 2080))
+                  val c = URL("https://www.youtube.com/generate_204").openConnection(proxy) as HttpURLConnection
+                  c.connectTimeout = 7000
+                  c.readTimeout = 7000
+                  c.responseCode == 204
+              } catch (e: Exception) { false }
+
+              override fun onResume() { super.onResume(); handler.post(tick) }
+              override fun onPause() { super.onPause(); handler.removeCallbacks(tick) }
+
+              private fun save() {
+                  prefs().edit().putString("l", JSONArray(links).toString()).apply()
+                  rows.removeAllViews()
+                  links.forEachIndexed { i, l ->
+                      val t = text("• " + if (l.startsWith("{")) "JSON" else Uri.decode(l.substringAfter('#', l.take(40))))
+                      t.setPadding(0, dp(8), 0, dp(8))
+                      t.setOnLongClickListener { AlertDialog.Builder(this).setItems(arrayOf("نمایش QR", "حذف")) { _, n -> if (n == 0) showQr(l) else { links.removeAt(i); save() } }.show(); true }
+                      rows.addView(t)
+                  }
+              }
+
+              private fun add(value: String) {
+                  if (value.isEmpty()) return
+                  if (value.startsWith("{")) { links.add(value); save(); return }
+                  if (value.startsWith("http")) {
+                      Thread {
+                          try {
+                              val body = URL(value).readText().trim()
+                              val plain = if (body.contains("://")) body else Parser.b64(body)
+                              runOnUiThread { plain.lines().map { it.trim() }.filter { it.contains("://") }.forEach { links.add(it) }; save() }
+                          } catch (e: Exception) { runOnUiThread { toast("خطا در دریافت ساب") } }
+                      }.start()
+                      return
+                  }
+                  value.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { links.add(it) }
+                  save()
+              }
+
+              private fun showQr(value: String) {
+                  try {
+                      val m = MultiFormatWriter().encode(value, BarcodeFormat.QR_CODE, 700, 700, mapOf(EncodeHintType.CHARACTER_SET to "UTF-8"))
+                      val px = IntArray(700 * 700) { if (m.get(it % 700, it / 700)) Color.BLACK else Color.WHITE }
+                      val img = ImageView(this)
+                      img.setImageBitmap(Bitmap.createBitmap(px, 700, 700, Bitmap.Config.ARGB_8888))
+                      img.adjustViewBounds = true
+                      AlertDialog.Builder(this).setView(img).show()
+                  } catch (e: Exception) { toast("برای QR خیلی بزرگ است") }
+              }
+
+              private fun shareApk() {
+                  if (Build.VERSION.SDK_INT < 29) { toast("اندروید ۱۰ به بالا لازم است"); return }
+                  try {
+                      val values = ContentValues().apply {
+                          put(MediaStore.Downloads.DISPLAY_NAME, "NetAzad.apk")
+                          put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                      }
+                      val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
+                      contentResolver.openOutputStream(uri)!!.use { out -> File(applicationInfo.sourceDir).inputStream().use { it.copyTo(out) } }
+                      val send = Intent(Intent.ACTION_SEND).setType("application/vnd.android.package-archive")
+                          .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      startActivity(Intent.createChooser(send, "ارسال"))
+                  } catch (e: Exception) { toast("ارسال ناموفق بود") }
+              }
+
+              private fun makeWarp() {
+                  toast("در حال ساخت…")
+                  Thread {
+                      try {
+                          val p = ProcessBuilder(File(applicationInfo.nativeLibraryDir, "libsingbox.so").path, "generate", "wg-keypair").start()
+                          val keys = p.inputStream.bufferedReader().readLines().associate { it.substringBefore(':') to it.substringAfter(':').trim() }
+                          val c = URL("https://api.cloudflareclient.com/v0a2158/reg").openConnection() as HttpURLConnection
+                          c.connectTimeout = 15000
+                          c.readTimeout = 15000
+                          c.requestMethod = "POST"
+                          c.doOutput = true
+                          c.setRequestProperty("Content-Type", "application/json")
+                          c.setRequestProperty("CF-Client-Version", "a-6.10-2158")
+                          c.setRequestProperty("User-Agent", "okhttp/3.12.1")
+                          val date = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.000'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date())
+                          val body = JSONObject().put("key", keys["PublicKey"]).put("tos", date).put("type", "Android")
+                              .put("install_id", "").put("fcm_token", "").put("model", "PC").put("locale", "en_US")
+                          c.outputStream.use { it.write(body.toString().toByteArray()) }
+                          val cfg = JSONObject(c.inputStream.bufferedReader().readText()).getJSONObject("config")
+                          val ip = cfg.getJSONObject("interface").getJSONObject("addresses")
+                          val id = Base64.decode(cfg.getString("client_id"), Base64.DEFAULT)
+                          val peer = JSONObject().put("address", "engage.cloudflareclient.com").put("port", 2408)
+                              .put("public_key", cfg.getJSONArray("peers").getJSONObject(0).getString("public_key"))
+                              .put("allowed_ips", JSONArray(listOf("0.0.0.0/0", "::/0")))
+                              .put("reserved", JSONArray(id.map { it.toInt() and 255 }))
+                          val w = JSONObject().put("type", "wireguard").put("tag", "warp").put("mtu", 1280)
+                              .put("address", JSONArray(listOf(ip.getString("v4") + "/32", ip.getString("v6") + "/128")))
+                              .put("private_key", keys["PrivateKey"]).put("peers", JSONArray().put(peer))
+                          prefs().edit().putString("w", w.toString()).apply()
+                          runOnUiThread { toast("WARP ساخته شد") }
+                      } catch (e: Exception) { runOnUiThread { toast("ساخت WARP ناموفق: " + e.message) } }
+                  }.start()
+              }
+
+              private fun connect(mode: Int, share: Boolean) {
+                  try {
+                      File(filesDir, "config.json").writeText(Parser.config(links, mode, share, prefs().getString("w", "")!!, prefs().getString("ip", "")!!, prefs().getString("sni", "")!!, prefs().getString("host", "")!!, prefs().getBoolean("ch", false), prefs().getBoolean("sp", false)))
+                      val i = Intent(this, CoreService::class.java)
+                      if (mode == 3) {
+                          val d = prefs().getString("dt", "")!!.split(Regex("\\s+"))
+                          require(d.size >= 2) { "دامنه و کلید را وارد کن" }
+                          val res = d.getOrElse(2) { "8.8.8.8:53" }
+                          val flag = when { res.startsWith("https://") -> "-doh"; res.endsWith(":853") -> "-dot"; else -> "-udp" }
+                          i.putExtra("dns", arrayOf("libdnstt.so", flag, res, "-pubkey", d[1], d[0], "127.0.0.1:7000"))
+                      }
+                      if (mode == 5) i.putExtra("dns", arrayOf("libbyedpi.so", "-i", "127.0.0.1", "-p", "7000", "--fake", "-1", "--ttl", "8", "-n", prefs().getString("sni", "")!!.ifEmpty { "www.google.com" }, "--auto=torst"))
+                      if (mode == 6) i.putExtra("dns", arrayOf("libbyedpi.so", "-i", "127.0.0.1", "-p", "7000", "--split", "1", "--disorder", "3+s", "--mod-http=h,d", "--auto=torst", "--tlsrec", "1+s"))
+                      if (mode == 7) i.putExtra("dns", arrayOf("libbyedpi.so", "-i", "127.0.0.1", "-p", "7000", "--oob", "1+s", "--auto=torst"))
+                      if (mode == 4) i.putExtra("dns", arrayOf("libbyedpi.so", "-i", "127.0.0.1", "-p", "7000", "--disorder", "1", "--auto=torst", "--tlsrec", "1+s"))
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                  } catch (e: Exception) { toast(e.message ?: "خطا") }
+              }
+          }
+          EOF
+      - name: Download core
+        run: |
+          for pair in arm64:arm64-v8a armv7:armeabi-v7a; do
+            arch=${pair%:*}
+            abi=${pair#*:}
+            name=sing-box-$SB-android-$arch
+            curl -fL https://github.com/SagerNet/sing-box/releases/download/v$SB/$name.tar.gz | tar xz
+            mkdir -p app/src/main/jniLibs/$abi
+            cp $name/sing-box app/src/main/jniLibs/$abi/libsingbox.so
+          done
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+      - name: Build dnstt
+        run: |
+          git clone --depth 1 https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
+          bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          out=$PWD/app/src/main/jniLibs
+          cd /tmp/dnstt/dnstt-client
+          GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC=$bin/aarch64-linux-android24-clang go build -o $out/arm64-v8a/libdnstt.so
+          GOOS=android GOARCH=arm GOARM=7 CGO_ENABLED=1 CC=$bin/armv7a-linux-androideabi24-clang go build -o $out/armeabi-v7a/libdnstt.so
+      - name: Build byedpi
+        run: |
+          git clone --depth 1 https://github.com/hufrea/byedpi /tmp/byedpi
+          bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          out=$PWD/app/src/main/jniLibs
+          for pair in aarch64-linux-android24:arm64-v8a armv7a-linux-androideabi24:armeabi-v7a; do
+            make -C /tmp/byedpi clean
+            make -C /tmp/byedpi CC=$bin/${pair%:*}-clang
+            cp /tmp/byedpi/ciadpi $out/${pair#*:}/libbyedpi.so
+          done
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetAzad-APK
+          path: app/build/outputs/apk/debug/*.apk

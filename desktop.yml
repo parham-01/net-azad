@@ -1,0 +1,32 @@
+name: Build Desktop
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, core: windows-amd64, ext: zip, bin: sing-box.exe, sep: ";"}
+          - {os: ubuntu-22.04, core: linux-amd64, ext: tar.gz, bin: sing-box, sep: ":"}
+          - {os: macos-latest, core: darwin-arm64, ext: tar.gz, bin: sing-box, sep: ":"}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - shell: bash
+        run: |
+          name=sing-box-1.12.12-${{ matrix.core }}
+          curl -fL -o core.${{ matrix.ext }} https://github.com/SagerNet/sing-box/releases/download/v1.12.12/$name.${{ matrix.ext }}
+          if [ "${{ matrix.ext }}" = zip ]; then 7z x core.zip; else tar xzf core.tar.gz; fi
+          cp $name/${{ matrix.bin }} .
+          pip install pyinstaller
+          pyinstaller --onefile --noconsole --name NetAzad --add-binary "${{ matrix.bin }}${{ matrix.sep }}." desktop.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetAzad-${{ matrix.core }}
+          path: dist/*
