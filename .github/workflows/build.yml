@@ -586,7 +586,7 @@ jobs:
           EOF
       - name: Download core
         run: |
-          for pair in arm64:arm64-v8a armv7:armeabi-v7a; do
+          for pair in arm64:arm64-v8a; do
             arch=${pair%:*}
             abi=${pair#*:}
             name=sing-box-$SB-android-$arch
