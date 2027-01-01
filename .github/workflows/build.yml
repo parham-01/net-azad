@@ -600,7 +600,7 @@ jobs:
           cache: false
       - name: Build dnstt
         run: |
-          git clone --depth 1 https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
+          git clone https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
           bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           out=$PWD/app/src/main/jniLibs
           cd /tmp/dnstt/dnstt-client
